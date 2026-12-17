@@ -3,7 +3,7 @@
 # checkout) and asserts the contract from docs/DESIGN.md. Offline except for the
 # one-time clone of the pinned upstream ref (skipped if it cannot be fetched).
 #
-# Runs in a sandbox copy of the repo so .cache/render never lands in the checkout;
+# Runs in a sandbox copy of the repo so .cache/render.* never lands in the checkout;
 # the upstream clone is shared through a symlink (or cloned fresh into the sandbox).
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=helpers.sh

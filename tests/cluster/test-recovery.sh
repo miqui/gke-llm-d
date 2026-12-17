@@ -19,7 +19,7 @@ assert_out_has "  - GKE cluster llm-d-lab" "lists the cluster"
 assert_out_has "Cloud NAT llm-d-nat" "lists the NAT"
 assert_out_has "node pool llm-d-pool" "lists the node pool attempt"
 assert_out_has "./scripts/cluster-up.sh --yes" "recovery: re-run up"
-assert_out_has "./scripts/cluster-down.sh --yes" "recovery: tear down"
+assert_out_has "./scripts/cluster-down.sh --ignore-state --yes" "recovery: tear down (pinned)"
 assert_out_has "gcloud container clusters list --project ${PROJ}" "how to check what exists"
 assert_log_lacks "default-pool" "default pool untouched after the failure (cluster stays usable)"
 echo "  ... and a plain re-run resumes"
@@ -40,7 +40,7 @@ new_sandbox
 ENVX=(CLUSTER_NAME=mine STUB_FAIL_ON="node-pools create")
 invoke cluster-up.sh --yes
 assert_rc 1 "exit 1"
-assert_out_has "CLUSTER_NAME=mine ./scripts/cluster-down.sh --yes" "down command includes CLUSTER_NAME=mine"
+assert_out_has "CLUSTER_NAME=mine NETWORK=llm-d-vpc SUBNET=llm-d-subnet ROUTER_NAME=llm-d-router NAT_NAME=llm-d-nat NODE_POOL=llm-d-pool ./scripts/cluster-down.sh --ignore-state --yes" "down command pins CLUSTER_NAME=mine and every other key"
 assert_out_has "CLUSTER_NAME=mine ./scripts/cluster-up.sh --yes" "up command includes CLUSTER_NAME=mine"
 cleanup_sandbox
 
@@ -293,7 +293,7 @@ assert_out_has "cluster-up.sh FAILED (exit 1)" "banner printed although nothing 
 assert_out_has "may now exist and be BILLING in project ${PROJ}" "says what may be billing"
 assert_out_has "  - existing cluster llm-d-lab (BILLING" "lists the existing cluster as billing"
 assert_out_has "  - existing Cloud NAT llm-d-nat" "lists the existing NAT"
-assert_out_has "./scripts/cluster-down.sh --yes" "recovery: tear down"
+assert_out_has "./scripts/cluster-down.sh --ignore-state --yes" "recovery: tear down (pinned)"
 cleanup_sandbox
 new_sandbox
 mkdir -p "${STUB_STATE}/container_clusters" "${STUB_STATE}/container_node-pools"

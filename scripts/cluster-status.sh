@@ -53,8 +53,10 @@ main() {
 
   # --context pins kubectl to this cluster even if another one is "current".
   step "nodes"
+  # cluster-up.sh never reads the state file, so the command is printed with the
+  # EFFECTIVE names (state file included) to hit the cluster checked above.
   if ! run kubectl --context "$(kube_context)" get nodes -o wide; then
-    warn "kubectl failed. If it timed out, your egress IP probably changed and is no longer in the master authorized networks (see masterAuthorizedNetworksConfig above): re-run ./scripts/cluster-up.sh --yes to add it, or set MASTER_AUTHORIZED_NETWORKS=<cidr>. If it reports an auth/exec-plugin error, install gke-gcloud-auth-plugin (see above). Otherwise refresh credentials: gcloud container clusters get-credentials ${CLUSTER_NAME} --project ${PROJECT_ID} --zone ${ZONE}"
+    warn "kubectl failed. If it timed out, your egress IP probably changed and is no longer in the master authorized networks (see masterAuthorizedNetworksConfig above): re-run $(pinned_target_prefix)./scripts/cluster-up.sh --yes to add it, or set MASTER_AUTHORIZED_NETWORKS=<cidr>. If it reports an auth/exec-plugin error, install gke-gcloud-auth-plugin (see above). Otherwise refresh credentials: gcloud container clusters get-credentials ${CLUSTER_NAME} --project ${PROJECT_ID} --zone ${ZONE}"
     exit 1
   fi
 }

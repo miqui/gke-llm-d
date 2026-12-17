@@ -297,8 +297,8 @@ effective target:
 + helm --kube-context gke_k8s-dev-412419_us-central1-a_llm-d-lab upgrade --install optimized-baseline oci://ghcr.io/llm-d/charts/llm-d-router-standalone --version v1.0.0 --namespace llm-d -f /Users/mi […]
 
 # 6/7 Model servers (3 x vLLM CPU, one per node)
-# generate .cache/render/kustomization.yaml (config.env values layered over manifests/modelserver-qwen-cpu)
-+ kubectl --context gke_k8s-dev-412419_us-central1-a_llm-d-lab kustomize /Users/miqui/development/gke-llm-d/.cache/render | kubectl --context gke_k8s-dev-412419_us-central1-a_llm-d-lab apply --namespa […]
+# generate .cache/render.XXXXXX/kustomization.yaml (config.env values layered over manifests/modelserver-qwen-cpu)
++ kubectl --context gke_k8s-dev-412419_us-central1-a_llm-d-lab kustomize /Users/miqui/development/gke-llm-d/.cache/render.XXXXXX | kubectl --context gke_k8s-dev-412419_us-central1-a_llm-d-lab apply --namespa […]
 
 # 7/7 Wait for readiness (timeout 1800s)
 First start is slow: each node pulls the vLLM CPU image (several GB) and then
@@ -401,26 +401,29 @@ test-down.sh: 44 passed, 0 failed, 0 skipped
 test-dry-run.sh: 54 passed, 0 failed, 0 skipped
 test-flags-help.sh: 27 passed, 0 failed, 0 skipped
 test-guard.sh: 34 passed, 0 failed, 0 skipped
+test-pinned-hints.sh: 40 passed, 0 failed, 0 skipped
 test-plugin.sh: 18 passed, 0 failed, 0 skipped
 test-recovery.sh: 147 passed, 0 failed, 0 skipped
 test-skip-policy.sh: 17 passed, 0 failed, 0 skipped
 test-state.sh: 88 passed, 0 failed, 0 skipped
 test-up.sh: 46 passed, 0 failed, 0 skipped
-cluster tests: all 10 files passed
+cluster tests: all 11 files passed
 ######## suite: llmd ########
 test-down.sh: 31 passed, 0 failed
 test-dry-run.sh: 45 passed, 0 failed
 test-fetch.sh: 4 passed, 0 failed
 test-guard.sh: 43 passed, 0 failed
 test-preflight.sh: 66 passed, 0 failed
+test-render-dir.sh: 42 passed, 0 failed
 test-render.sh: 49 passed, 0 failed
 test-retry.sh: 28 passed, 0 failed
 test-router-chart.sh: 14 passed, 0 failed
+test-smoke-inpod-path.sh: 8 passed, 0 failed
 test-smoke-inpod.sh: 32 passed, 0 failed
 test-smoke.sh: 29 passed, 0 failed
 test-state.sh: 44 passed, 0 failed
-test-up.sh: 114 passed, 0 failed
-llmd tests: all 12 files passed
+test-up.sh: 116 passed, 0 failed
+llmd tests: all 14 files passed
 ======== summary ========
   cluster  PASS
   llmd     PASS
@@ -434,9 +437,9 @@ cluster suite; both exit 0 here, per-file counts as in the table above):
 
 ```console
 $ REQUIRE_TOOLS=1 bash tests/llmd/run.sh | tail -n 1
-llmd tests: all 12 files passed
+llmd tests: all 14 files passed
 $ bash tests/cluster/run.sh | tail -n 1
-cluster tests: all 10 files passed
+cluster tests: all 11 files passed
 ```
 
 The same full run with tools required, last four lines (it also exits 0 here,
@@ -631,7 +634,9 @@ Override by exporting before running, e.g.
 - `PROJECT_ID`, `REGION`, `ZONE` — where everything lives
   (`k8s-dev-412419`, `us-central1`, `us-central1-a`).
 - `CLUSTER_NAME`, `NETWORK`, `SUBNET`, `NODE_POOL`, `ROUTER_NAME`,
-  `NAT_NAME` — resource names.
+  `NAT_NAME` — resource names. `NODE_POOL` must not be `default-pool`
+  (GKE's temporary initial pool, which `cluster-up.sh` deletes): the script
+  rejects it with exit 2 before doing anything, also with `--dry-run`.
 - `NODE_COUNT` (3), `CPU_MACHINE_TYPE` (`c3-standard-8`), `NODE_DISK_SIZE_GB`
   (100), `NODE_DISK_TYPE` (`pd-balanced`; C3 cannot use `pd-standard`).
 - `ACCELERATOR` — `cpu` (default) or `gpu` (see [GPU later](#gpu-later));
@@ -682,6 +687,16 @@ hybrid of two sources:
 
 If `cluster-down.sh` finds nothing matching it says so and lists the
 project's clusters instead of reporting success.
+
+`cluster-up.sh` never reads the state file, so commands the scripts **print**
+for a specific run carry the effective target themselves: the failure banner
+and (when the state file could not be written) the final summary print
+`PROJECT_ID=… REGION=… ZONE=… CLUSTER_NAME=… NETWORK=… SUBNET=… ROUTER_NAME=…
+NAT_NAME=… NODE_POOL=… ./scripts/cluster-down.sh --ignore-state --yes`, and
+`cluster-status.sh` prefixes its suggested `./scripts/cluster-up.sh --yes` with
+the same assignments (values taken from the state file when that is where the
+target came from). Without them a bare command would be re-targeted by an older
+state file (teardown) or by the `config.env` defaults (re-run).
 
 The llm-d scripts (`llm-d-up.sh`, `llm-d-down.sh`, `smoke-test.sh`) read the
 same file, but **only to derive the expected kube-context**:
@@ -960,8 +975,11 @@ Honest list of what has **not** been proven on real hardware:
   three metrics is short. Request more under
   IAM & Admin → Quotas, or pick another `REGION`/`ZONE`. The cluster and
   NAT created before that step keep billing: re-run `cluster-up.sh --yes`
-  after fixing quota, or run `cluster-down.sh --yes` (the script prints this
-  when a step fails — also on a re-run where everything already existed).
+  after fixing quota, or tear down with the `cluster-down.sh` command the
+  script prints when a step fails (also on a re-run where everything already
+  existed). That command lists **every** resource name explicitly and passes
+  `--ignore-state`, so it targets this run's resources even if an older
+  `.cache/cluster-state.env` records a different cluster; paste it as printed.
   `SKIP_QUOTA_PREFLIGHT=true` silences the preflight. The warning is
   advisory: the quota parsing is unverified against the live API, and on a
   re-run the existing nodes already count as "used".
