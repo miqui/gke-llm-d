@@ -1,0 +1,355 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit configuration for gke-llm-d (config "V2": no `version:` key).
+#
+# Learner's note: CodeRabbit reads this file from the repo root. Anything not
+# set here keeps CodeRabbit's default, so every key below is a deliberate
+# choice. The `$schema` line above makes editors
+# validate and autocomplete this file; it is also what this repo was checked
+# against (docs: https://docs.coderabbit.ai/reference/configuration).
+#
+# What this repo is (so the review guidance below makes sense): Bash wrappers
+# around the gcloud CLI that create a private zonal GKE cluster and deploy
+# llm-d. Running them for real SPENDS MONEY (~$1.2-1.5/h) and the repo is
+# PUBLIC. The biggest review risks are therefore: acting on the wrong
+# project/cluster, orphaned billable resources, CI that can reach GCP, and
+# leaked secrets. docs/DESIGN.md is the binding contract.
+
+language: en-US
+
+# Max 250 characters (schema limit). Tone changes wording, not volume;
+# volume is controlled by `reviews.profile`.
+tone_instructions: >-
+  Be concise and direct; no praise or filler. Lead with the risk (money,
+  wrong project/cluster, orphaned resources, secrets, CI reaching GCP), cite
+  file and line, suggest the smallest fix. Say UNVERIFIED when unsure.
+
+# Stable features only; this repo is not a place to try beta behaviour.
+early_access: false
+
+reviews:
+  # `assertive` = every severity inline, and stricter tool rule sets
+  # (shellcheck --severity=style, zizmor "pedantic", yamllint default rules).
+  # Chosen because (a) these scripts spend real money, so a nitpick about a
+  # missing quote or --project is cheap next to a wrong delete, and (b) this
+  # is a learning repo: the extra feedback is the point. If it gets noisy,
+  # drop to `chill` (still reports bugs and security issues).
+  # Docs: https://docs.coderabbit.ai/pr-reviews/review-style
+  profile: assertive
+
+  # The owner merges his own PRs; a bot "changes requested" state would only
+  # get in the way. Findings still show up as inline comments.
+  request_changes_workflow: false
+
+  high_level_summary: true
+  # Bash scripts that mostly run one gcloud command after another: a sequence
+  # diagram adds length, not insight (docs/DESIGN.md already has a diagram).
+  sequence_diagrams: false
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  # Keep the long walkthrough folded so the PR conversation stays readable.
+  collapse_walkthrough: true
+  # Solo-owner repo with no label scheme: skip reviewer/label suggestions.
+  suggested_reviewers: false
+  suggested_labels: false
+
+  # Generated or local-only paths. They are gitignored (.cache/, .worktrees/,
+  # *.log, tmp/), so this only matters if one is force-added by mistake.
+  # Only "!" (exclude) patterns on purpose: any plain include pattern would
+  # turn this list into an allowlist and silently stop review of everything
+  # else. CodeRabbit already skips lock files, binaries and generated code
+  # by default.
+  # Docs: https://docs.coderabbit.ai/pr-reviews/which-files
+  path_filters:
+    - "!.cache/**"
+    - "!.worktrees/**"
+    - "!tmp/**"
+    - "!.tmp/**"
+    - "!**/*.log"
+    - "!**/*.tmp"
+
+  # Short, checkable rules per area. They steer comments; they do not change
+  # which files are reviewed (that is path_filters). Each entry may be up to
+  # 20,000 characters; these are deliberately far shorter.
+  # Docs: https://docs.coderabbit.ai/pr-reviews/review-instructions
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Public repo: flag any committed token, key, password, kubeconfig or
+        credential file, and any secret printed or logged by a script.
+        Flag anything that could make a script act on a project or cluster
+        other than the one the operator intends.
+
+    - path: "scripts/**"
+      instructions: |
+        These scripts create and delete billable GCP resources. Check:
+        - `#!/usr/bin/env bash` + `set -euo pipefail`; shellcheck -x clean
+          (any `# shellcheck disable=` needs a stated reason); `shfmt -i 2`.
+        - Bash 3.2 compatible (macOS /bin/bash): flag `declare -A`, `mapfile`,
+          `readarray`, `${var,,}`/`${var^^}`, `|&`, `&>>`, `wait -n`.
+        - Every expansion quoted; no `eval`; never `source` a state/cache file
+          (it is parsed against a whitelist).
+        - Flags `-h/--help`, `-n/--dry-run`, `-y/--yes`. Without --dry-run a
+          mutating script needs --yes, else it prints the plan and exits 2.
+        - `--dry-run` must execute NOTHING: no gcloud, kubectl, helm, git,
+          curl, no describe/exists probes, no network, no IP auto-detect. It
+          prints `+ <cmd>` and exits 0. Flag any command that can run before
+          the dry-run check (preflights and probes included).
+        - Every `gcloud` call passes `--project "$PROJECT_ID"` explicitly.
+        - Every kubectl call has `--context`, every helm call `--kube-context`
+          (the context validated by the guard); read-only kubectl probes have
+          `--request-timeout`, long operations an explicit `--timeout`.
+        - Never act on the wrong project/cluster: an explicit value that
+          differs from the recorded state must be refused (exit 2), not guessed.
+        - Idempotent: `*-up.sh` skips what exists, `*-down.sh` skips what is
+          gone; a re-run after a partial failure must work.
+        - Teardown deletes in reverse dependency order (cluster, NAT, Cloud
+          Router, subnet, VPC) and must not orphan billable resources (nodes,
+          disks, NAT, load balancers, forwarding rules, static IPs). A failed
+          delete must say what may remain and exit non-zero, never "success".
+        - Names, versions and project come from config.env, not hardcoded.
+        - Cost warning/banner and teardown hint stay in place.
+
+    - path: "tests/**"
+      instructions: |
+        Tests run with bash and stubs only (tests/stubs, tests/llmd/stubs).
+        - Nothing here may reach GCP. The only real-tool/network use allowed is
+          the documented one: `kubectl kustomize`, `helm pull|template` of the
+          pinned chart, `git fetch` of the pinned llm-d commit, once per run via
+          UPSTREAM_CACHE and wrapped in retry_net.
+        - Not tautological: assert behaviour (stub call log, exit code, call
+          ORDER, files written), not that the script prints its own strings.
+          A dry-run test must assert the stub log is empty.
+        - A skipped test must go through the skip helper so it FAILS under
+          REQUIRE_TOOLS=1 (CI=true implies it). Flag bare `exit 0`/`return 0`
+          skips and `|| true` that swallow a failing assertion.
+        - Extension-less stubs need a shell shebang so CI's shellcheck covers
+          them. New suites must be wired into tests/run.sh.
+        - Same style rules as scripts: set -euo pipefail where applicable,
+          bash 3.2 compatible, shfmt -i 2, quoted variables.
+
+    - path: "manifests/**"
+      instructions: |
+        Kustomize overlay + router helm values for llm-d on 3 nodes.
+        - One vLLM replica per node: REQUIRED (not preferred) podAntiAffinity
+          on topologyKey kubernetes.io/hostname; replicas equals node count.
+        - Rollout strategy RollingUpdate with maxSurge 0 and maxUnavailable 1
+          (a 4th pod can never schedule).
+        - Deployment spec.selector is only `llm-d.ai/role`; guide/model labels
+          live on the pod template only (the selector is immutable).
+        - Images pinned to a version tag or digest, never `:latest`; must match
+          config.env (VLLM_CPU_TAG, chart versions).
+        - Resource sizing is justified in a comment or docs/DESIGN.md; sizing
+          not measured on real GKE is labelled UNVERIFIED. Router CPU requests
+          must stay consistent with LLMD_ROUTER_CPU_MILLI in
+          scripts/lib-llmd.sh (the capacity preflight).
+        - No Secret, HF token or credential; the model is public.
+        - Do not copy upstream llm-d files into the repo; patch them.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        CI is keyless. Flag any of:
+        - `google-github-actions/*` auth/setup with credentials, `id-token:
+          write`, any `secrets.*`, service-account keys, Workload Identity.
+        - A step that runs scripts/cluster-up.sh, llm-d-up.sh or the *-down.sh
+          scripts, or gcloud/kubectl/helm against a real cluster. (Tests may
+          only run through `bash tests/run.sh`, which uses stubs.)
+        - Any `uses:` not pinned to a full 40-char commit SHA with a trailing
+          `# vX.Y.Z` comment.
+        - Missing top-level `permissions: contents: read`, wider permissions
+          without a reason, `pull_request_target`, checkout without
+          `persist-credentials: false`, `${{ github.event.* }}` inside `run:`.
+        - Renamed jobs: `lint` and `test` are required status checks.
+        - `runs-on: ubuntu-latest` (use the pinned ubuntu-24.04); downloaded
+          tool binaries without version + sha256 verification; `CI=true`
+          removed from the test job (it makes skipped tests fail).
+
+    - path: "config.env"
+      instructions: |
+        Single source of truth; it is sourced, never executed.
+        - Keep the `: "${VAR:=default}"` form so exported overrides win.
+        - No secrets, no mutating default behaviour.
+        - Pinned versions (LLM_D_COMMIT, VLLM_CPU_TAG, chart/API versions,
+          image digests) are never `latest`; a bump must be mirrored in
+          manifests/ and the docs in the same PR.
+        - Each new variable has a comment saying what it does and who uses it.
+
+    - path: "{README.md,docs/**}"
+      instructions: |
+        - docs/DESIGN.md is the binding contract: flag code or CI that
+          contradicts it, and behaviour changes that do not update it.
+        - A claim not verified on real hardware/cloud (sizing, prices, GKE
+          behaviour, upstream details) must be labelled UNVERIFIED.
+        - Cost warnings and the "run scripts/cluster-down.sh when done" reminder
+          must stay.
+        - README "Run manually" may contain only commands that were really
+          executed, with real (not invented or "typical") output. Flag
+          fabricated or hand-edited output and unmarked placeholders.
+        - Versions, flags and file names mentioned must match config.env and
+          the scripts' --help.
+
+  auto_review:
+    enabled: true
+    # Do not spend a review on work-in-progress drafts.
+    drafts: false
+    # The default branch (main) is always reviewed; listing it is explicit.
+    base_branches:
+      - "main"
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+
+  # Opt-in code writers stay OFF: this repo does not want the bot generating
+  # or committing code. (`finishing_touches.docstrings` is deprecated and a
+  # no-op in the schema, so it is not listed.)
+  # Docs: https://docs.coderabbit.ai/finishing-touches/unit-test-generation
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  # Built-in + custom pre-merge checks. All "warning" (never "error"): the
+  # owner merges himself, and per the docs `error` only blocks merges when
+  # paired with automatic approvals, so it would add friction, not safety.
+  # Promote the CI check to "error" if you ever want it to be a hard gate.
+  # Custom checks are plan-dependent (see the docs page); the built-in ones
+  # always work. Docs: https://docs.coderabbit.ai/pr-reviews/pre-merge-checks
+  pre_merge_checks:
+    # Bash has no docstrings; the default 80% threshold would only warn.
+    docstrings:
+      mode: "off"
+    title:
+      mode: "warning"
+      requirements: >-
+        Conventional Commits: `feat|fix|chore|docs|test|ci|refactor:` followed
+        by a short imperative summary.
+    # No PR template and no linked-issue workflow in this repo.
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
+    custom_checks:
+      - name: "No GCP credentials or deploy steps in CI"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: |
+          Fail if the PR changes anything under .github/ (workflows, actions)
+          so that CI could reach GCP or a real cluster. Specifically fail on:
+          use of google-github-actions/auth or setup-gcloud with credentials;
+          `permissions: id-token: write`; use of `secrets.*`; service-account
+          key or Workload Identity configuration; a workflow step that runs
+          scripts/cluster-up.sh, scripts/llm-d-up.sh, scripts/cluster-down.sh,
+          scripts/llm-d-down.sh or gcloud/kubectl/helm against a real
+          endpoint. Running `bash tests/run.sh` (stubs only) is allowed.
+          Pass if no .github/ file changed or none of the above appears.
+      - name: "Scripts honor dry-run and --yes contract"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: |
+          If the PR changes scripts/*.sh, pass only if all hold for every
+          changed or added code path: (1) `--dry-run` executes nothing (no
+          gcloud, kubectl, helm, git, curl, no probes, no network) and prints
+          `+ <cmd>`; (2) a mutating action without --dry-run requires --yes,
+          otherwise the script prints the plan and exits 2; (3) every gcloud
+          call has an explicit `--project`; (4) every kubectl call has
+          `--context` and every helm call `--kube-context`. Fail and name the
+          file and line of the first violation. Pass if no script changed.
+      - name: "Manifest invariants preserved"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: |
+          If the PR changes manifests/, pass only if the model-server
+          Deployment still has: required (not preferred) podAntiAffinity on
+          kubernetes.io/hostname; strategy maxSurge 0 / maxUnavailable 1;
+          spec.selector containing only `llm-d.ai/role`; an image tag or
+          digest that is not `latest`; and no Secret or HF token. Fail and
+          name the violated invariant. Pass if manifests/ is unchanged.
+
+  # Tools run linters inside CodeRabbit's sandbox. Enabled = relevant to this
+  # repo's file types. Tools for languages the repo does not contain (ruff,
+  # eslint, golangci-lint, ...) are left at their default: each only runs on
+  # its own file types, so there is nothing for them to report. Only tools
+  # that COULD fire on this repo's files and add noise or duplicates are
+  # switched off below.
+  # Docs: https://docs.coderabbit.ai/tools/list
+  tools:
+    # Only looks at *.sh/.bash files; the extension-less stubs in tests/ are
+    # covered by CI's own shellcheck. CodeRabbit may skip it entirely because
+    # CI already runs shellcheck.
+    shellcheck:
+      enabled: true
+    # GitHub Actions workflow linters (syntax/expressions + security).
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    # Feeds the PR's CI check output (the `lint` / `test` jobs) into the review.
+    github-checks:
+      enabled: true
+    yamllint:
+      enabled: true
+    markdownlint:
+      enabled: true
+    # Secret scanning; the schema key is `gitleaks` but it runs Betterleaks,
+    # the same scanner CI uses (`betterleaks dir .`). Public repo: keep it on.
+    gitleaks:
+      enabled: true
+    # Infrastructure-as-code misconfiguration scanner (runs on the YAML under
+    # manifests/ and .github/).
+    checkov:
+      enabled: true
+    # Off: overlaps checkov (same IaC YAML), or no matching files, or noisy.
+    trivy:
+      enabled: false
+    trufflehog:
+      enabled: false
+    osvScanner:
+      enabled: false  # no package manifests/lockfiles
+    presidio:
+      enabled: false  # PII detector; this repo has no user data
+    dotenvLint:
+      enabled: false  # config.env is sourced shell, not dotenv syntax
+    languagetool:
+      enabled: false  # grammar nitpicks on a 1000-line README
+    opengrep:
+      enabled: false
+    semgrep:
+      enabled: false
+    ast-grep:
+      enabled: false  # no rule directories in this repo
+
+chat:
+  # Reply when someone comments or asks a question on a PR/review thread.
+  auto_reply: true
+  # No ASCII/emoji art in chat answers.
+  art: false
+
+knowledge_base:
+  # Use the repo's own contract documents as review criteria. DESIGN.md is
+  # binding for everything; README.md documents the user-facing flags and
+  # behaviour, so it applies to the scripts and the docs themselves.
+  # Docs: https://docs.coderabbit.ai/knowledge-base/code-guidelines
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - files: "docs/DESIGN.md"
+        applyTo: "**"
+      - files: "README.md"
+        applyTo: "scripts/**,README.md,docs/**"
+  # `local` = learn from and use only this repository's PR discussions and
+  # issues. The conventions here are unusual (e.g. --dry-run executes nothing),
+  # so patterns learned from other repositories could mislead the review.
+  learnings:
+    scope: local
+  pull_requests:
+    scope: local
+  issues:
+    scope: local
