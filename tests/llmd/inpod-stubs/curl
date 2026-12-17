@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Fake `curl` used ONLY to exercise the in-pod smoke script on this machine
+# (see test-smoke-inpod.sh). Emulates: router /v1/models + /v1/completions and
+# per-replica vLLM /metrics. NEVER touches the network.
+#
+# State: $FAKE_DIR/<ip>/ holds one file per request served by that replica.
+#   FAKE_REPLICA_IPS   space-separated replica IPs (default 10.0.0.1 10.0.0.2 10.0.0.3)
+#   FAKE_ALL_TO        index of the only replica that serves traffic (default: hash spread)
+#   FAKE_NO_METRICS=1  /metrics lacks the request counter
+#   FAKE_MODELS_BODY   override /v1/models JSON body
+#   FAKE_HTTP_CODE     status code for completions (default 200)
+#   FAKE_TIME_OFFSET   seconds added to every %{time_total} (4294.967296 = the real bug)
+#   FAKE_TIME_TOTAL    replace %{time_total} verbatim (e.g. "" or "4,297")
+# Bodies have NO trailing newline (like vLLM), so anything glued to the body shows.
+set -euo pipefail
+: "${FAKE_DIR:?}"
+read -r -a ips <<<"${FAKE_REPLICA_IPS:-10.0.0.1 10.0.0.2 10.0.0.3}"
+out_file="" data="" url="" write_out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -o)
+    out_file="$2"; shift
+    ;;
+  -w)
+    write_out="$2"; shift
+    ;;
+  -d)
+    data="$2"; shift
+    ;;
+  -H | -m) shift ;;
+  -*) ;;
+  *) url="$1" ;;
+  esac
+  shift
+done
+
+emit() { # BODY CODE TIME  (honours -o / -w like curl)
+  local body="$1" code="$2" t="$3"
+  # Real curl 7.55 prints time_total with 6 decimals; FAKE_TIME_OFFSET reproduces
+  # the field bug (+2^32 us = 4294.967296 s) seen on the emulated-amd64 kind run.
+  t="$(awk -v t="${t}" -v o="${FAKE_TIME_OFFSET:-0}" 'BEGIN {printf "%.6f", t + o}')"
+  t="${FAKE_TIME_TOTAL-${t}}"
+  if [[ -n "${out_file}" ]]; then printf '%s' "${body}" >"${out_file}"; else printf '%s' "${body}"; fi
+  case "${write_out}" in
+  *'%{http_code}'*) printf '%b' "${write_out}" | sed -e "s/%{http_code}/${code}/" -e "s/%{time_total}/${t}/" ;;
+  esac
+}
+
+case "${url}" in
+*/v1/models)
+  models_body="{\"data\":[{\"id\":\"${MODEL}\"}]}"
+  emit "${FAKE_MODELS_BODY:-${models_body}}" 200 0.012
+  ;;
+*/v1/completions)
+  idx=$(($(printf '%s' "${data}" | cksum | cut -d' ' -f1) % ${#ips[@]}))
+  [[ -n "${FAKE_ALL_TO:-}" ]] && idx="${FAKE_ALL_TO}"
+  mkdir -p "${FAKE_DIR}/${ips[$idx]}"
+  : >"${FAKE_DIR}/${ips[$idx]}/req.$$.${RANDOM}"
+  emit '{"choices":[{"text":" Paris."}]}' "${FAKE_HTTP_CODE:-200}" 0.5
+  ;;
+*:8000/metrics)
+  ip="${url#http://}"
+  ip="${ip%%:*}"
+  n=0
+  if [[ -d "${FAKE_DIR}/${ip}" ]]; then n=$(find "${FAKE_DIR}/${ip}" -type f | wc -l | tr -d ' '); fi
+  if [[ "${FAKE_NO_METRICS:-}" != "1" ]]; then
+    printf 'vllm:request_success_total{engine="0",finished_reason="stop",model_name="m"} %s.0\n' "${n}"
+    printf 'vllm:request_success_total{engine="0",finished_reason="length",model_name="m"} 0.0\n'
+    printf 'vllm:request_success_created{engine="0",finished_reason="stop",model_name="m"} 1.7e+09\n'
+  fi
+  printf 'vllm:num_requests_running{engine="0",model_name="m"} 0.0\n'
+  ;;
+*)
+  echo "fake curl: unexpected URL ${url}" >&2
+  exit 7
+  ;;
+esac

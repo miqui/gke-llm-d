@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Fake `git` for the llm-d layer tests. NEVER touches the network.
+#
+#   STUB_LOG        (required) every call appends one line: `git <argv>`.
+#   STUB_GIT_HEAD   commit printed by `rev-parse HEAD` (default: the pinned
+#                   LLM_D_COMMIT from config.env, i.e. a "good" clone).
+#   STUB_GIT_FETCH_SHA_FAIL=1   `fetch ... origin <40-hex sha>` fails (a server
+#                   that refuses bare SHAs); a branch fetch still works.
+#   STUB_GIT_FETCH_FAIL=1       every `fetch` fails (offline).
+#   STUB_GIT_FETCH_FAIL_COUNT=N the first N `fetch` calls (counted in
+#                   $STUB_STATE, default $STUB_LOG.state) fail, later ones work:
+#                   a transient network error.
+#
+# Like real git, `remote add origin` fails when the remote already exists, so a
+# retry that forgets to start from a clean directory is caught.
+#
+# `init DEST` creates DEST/.git and DEST/guides so the scripts' "is the
+# checkout there?" test works on the second run (idempotency tests).
+set -euo pipefail
+: "${STUB_LOG:?STUB_LOG must be set}"
+printf 'git %s\n' "$*" >>"${STUB_LOG}"
+
+dir=""
+args=("$@")
+if [[ "${args[0]:-}" == "-C" ]]; then
+  dir="${args[1]}"
+  args=("${args[@]:2}")
+fi
+if [[ "${args[0]:-}" == "-c" ]]; then args=("${args[@]:2}"); fi
+case "${args[0]:-}" in
+init)
+  dest="${args[$((${#args[@]} - 1))]}"
+  mkdir -p "${dest}/.git" "${dest}/guides"
+  ;;
+remote)
+  if [[ "${args[1]:-}" == "add" && -n "${dir}" ]]; then
+    if [[ -e "${dir}/.git/stub-remote-origin" ]]; then
+      echo "error: remote origin already exists." >&2
+      exit 3
+    fi
+    : >"${dir}/.git/stub-remote-origin"
+  fi
+  ;;
+fetch)
+  if [[ "${STUB_GIT_FETCH_FAIL:-}" == "1" ]]; then
+    echo "git-stub: injected fetch failure" >&2
+    exit 128
+  fi
+  if [[ -n "${STUB_GIT_FETCH_FAIL_COUNT:-}" ]]; then
+    counter="${STUB_STATE:-${STUB_LOG}.state}/git-fetch-count"
+    mkdir -p "$(dirname "${counter}")"
+    n=0
+    [[ ! -f "${counter}" ]] || n="$(cat "${counter}")"
+    n=$((n + 1))
+    printf '%s' "${n}" >"${counter}"
+    if ((n <= STUB_GIT_FETCH_FAIL_COUNT)); then
+      echo "git-stub: injected transient fetch failure ${n}/${STUB_GIT_FETCH_FAIL_COUNT}" >&2
+      exit 128
+    fi
+  fi
+  last="${args[$((${#args[@]} - 1))]}"
+  if [[ "${STUB_GIT_FETCH_SHA_FAIL:-}" == "1" && "${last}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "fatal: remote error: upload-pack: not our ref ${last}" >&2
+    exit 128
+  fi
+  ;;
+rev-parse)
+  printf '%s\n' "${STUB_GIT_HEAD:-e7732dc910d4becb731f73c6a4ed6e4c582221db}"
+  ;;
+esac
+exit 0

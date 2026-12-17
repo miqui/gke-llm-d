@@ -1,0 +1,44 @@
+## Lab-sized overrides for the llm-d router (standalone chart).
+## Layered LAST (after upstream base.values.yaml and optimized-baseline.values.yaml)
+## by scripts/llm-d-up.sh.
+##
+## Why: the upstream base values request 4 CPU / 8 GiB for the EPP container AND
+## 4 CPU / 8 GiB for the Envoy sidecar = 8 CPU / 16 GiB for ONE router pod.
+## A c3-standard-8 node only has ~7.9 vCPU allocatable (minus GKE system pods),
+## so with upstream values the router pod could never be scheduled. The router
+## is a thin request-picker; 0.5 CPU total is ample for a 3-replica CPU demo.
+## Together with a 5-CPU model server, a node that hosts the router stays well
+## under its allocatable CPU.
+
+router:
+  epp:
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+
+  proxy:
+    # Same flags as upstream recipes/router/base.values.yaml, except
+    # `--concurrency` (Envoy worker threads) lowered from 8 to 2 to match the
+    # CPU request. Lists are replaced wholesale by Helm, hence repeated in full.
+    args:
+      - "--service-node"
+      - "envoy-sidecar"
+      - "--log-level"
+      - "warn"
+      - "--concurrency"
+      - "2"
+      - "--drain-strategy"
+      - "immediate"
+      - "--drain-time-s"
+      - "60"
+      - "-c"
+      - "/etc/envoy/envoy.yaml"
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        memory: 1Gi

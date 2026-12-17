@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Fake `kubectl` for tests (shared by cluster and llm-d layers). NEVER talks to
+# a cluster: appends its argv to $STUB_LOG and answers a few canned queries.
+# Extend as needed; keep logging first and keep existing behaviour intact.
+#
+#   STUB_LOG              (required) every call appends one line: `kubectl <argv>`.
+#   STUB_KUBECTL_FAIL=1   every call fails (exit 1).
+#   STUB_KUBECTL_CONTEXT  answer of `config current-context` (default: the lab
+#                         GKE context; the value NONE => "context not set", exit 1).
+#   STUB_ROLLOUT_RC       exit code of `rollout status` (default 0).
+#   STUB_RUN_OUTPUT       stdout of `kubectl run` (default: SMOKE_RESULT=PASS).
+#   STUB_RUN_RC           exit code of `kubectl run` (default 0).
+#   STUB_PODS             output of the pod name=IP jsonpath query (default: 3 pods).
+#   STUB_DEPLOY_SELECTOR  output of `get deployment ... jsonpath` (spec.selector
+#                         .matchLabels as JSON; default: empty = Deployment absent).
+#   STUB_DEPLOY_GUIDE     its metadata label llm-d.ai/guide (default: empty).
+#   STUB_NODE_COUNT       number of nodes `get nodes` lists (default 3).
+#   STUB_NO_POOL_NODES=1  `get nodes` WITH a label selector lists nothing (no
+#                         labelled model-server nodes, as on kind).
+#   STUB_NODE_ALLOC_CPU   `get node X jsonpath` allocatable cpu (default 7910m).
+#   STUB_NODE_REQUESTS    cpu requests (one per line) of the pods on a node
+#                         (default: 1100m + 200m).
+#   STUB_DEPLOYMENTS      output of `get deployments ... jsonpath`: lines of
+#                         "<name> <pod-template llm-d.ai/role>" (default: none).
+#   STUB_ROUTER_PRESENT=1 `get deployment X -o name` finds the router (default:
+#                         absent => empty output).
+#   STUB_RAW_FAIL=1       `get --raw=...` (the API readiness probe) fails.
+set -euo pipefail
+: "${STUB_LOG:?STUB_LOG must be set}"
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG}"
+if [[ "${STUB_KUBECTL_FAIL:-}" == "1" ]]; then
+  echo "kubectl-stub: injected failure" >&2
+  exit 1
+fi
+# A consumer such as `kubectl apply -f -` must drain a pipe, otherwise the
+# producer on the left (e.g. `kubectl kustomize`) dies of SIGPIPE under pipefail.
+case " $* " in
+*" -f - "*) cat >/dev/null ;;
+esac
+case " $* " in
+*" get nodes "*)
+  if [[ "${STUB_NO_POOL_NODES:-}" == "1" ]] && [[ " $* " == *" --selector "* || " $* " == *" -l "* || " $* " == *" --selector="* ]]; then
+    exit 0
+  fi
+  if [[ " $* " == *" --no-headers "* ]]; then
+    for ((i = 1; i <= ${STUB_NODE_COUNT:-3}; i++)); do
+      printf 'stub-node-%s   Ready    <none>   1m    v1.stub\n' "${i}"
+    done
+  else
+    printf 'NAME            STATUS   ROLES    AGE   VERSION\n'
+    for ((i = 1; i <= ${STUB_NODE_COUNT:-3}; i++)); do
+      printf 'stub-node-%s   Ready    <none>   1m    v1.stub\n' "${i}"
+    done
+  fi
+  ;;
+*" get node "*"jsonpath="*) printf '%s' "${STUB_NODE_ALLOC_CPU:-7910m}" ;;
+*" get pods "*"spec.nodeName="*) printf '%b\n' "${STUB_NODE_REQUESTS:-1100m\n200m}" ;;
+*" get deployments "*) [[ -z "${STUB_DEPLOYMENTS:-}" ]] || printf '%b\n' "${STUB_DEPLOYMENTS}" ;;
+*" get deployment "*" -o name "*) [[ "${STUB_ROUTER_PRESENT:-}" != "1" ]] || printf 'deployment.apps/router\n' ;;
+*" get deployment "*"metadata.labels"*) printf '%s' "${STUB_DEPLOY_GUIDE:-}" ;;
+*" get deployment "*"jsonpath="*) printf '%s' "${STUB_DEPLOY_SELECTOR:-}" ;;
+*" config current-context "*)
+  ctx="${STUB_KUBECTL_CONTEXT-gke_k8s-dev-412419_us-central1-a_llm-d-lab}"
+  if [[ "${ctx}" == "NONE" ]]; then
+    echo "error: current-context is not set" >&2
+    exit 1
+  fi
+  printf '%s\n' "${ctx}"
+  ;;
+*" get --raw="*)
+  if [[ "${STUB_RAW_FAIL:-}" == "1" ]]; then
+    echo "kubectl-stub: Unable to connect to the server (injected /readyz failure)" >&2
+    exit 1
+  fi
+  printf 'ok'
+  ;;
+*" kustomize "*) printf '# kubectl-stub: kustomize output\n' ;;
+*" rollout status "*) exit "${STUB_ROLLOUT_RC:-0}" ;;
+*" get pods "*"jsonpath="*)
+  printf '%s' "${STUB_PODS-decode-a=10.0.0.1 decode-b=10.0.0.2 decode-c=10.0.0.3 }"
+  ;;
+*" run "*)
+  printf '%s\n' "${STUB_RUN_OUTPUT:-SMOKE_RESULT=PASS}"
+  exit "${STUB_RUN_RC:-0}"
+  ;;
+esac
+exit 0

@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Fake `gcloud` for tests. NEVER talks to GCP.
+#
+#   STUB_LOG        (required) file; every call appends one line: its argv.
+#                   The line is written with ONE printf (a single O_APPEND
+#                   write), so line order in the file is the call order even
+#                   if two stub processes ever overlap. Tests assert order
+#                   from line numbers of that single file, never from clocks.
+#   STUB_STATE      directory holding fake resources (default: $STUB_LOG.state).
+#   STUB_FAIL_ON    if set and the argv contains this substring, exit 1.
+#   STUB_FAIL_EXACT if set and the whole argv equals this string, exit 1.
+#   STUB_DESCRIBE_SEP   separator for the authorized-networks list printed by
+#                   `clusters describe --format value(masterAuthorizedNetworksConfig...)`
+#                   (default ';').
+#   STUB_QUOTA_LIMIT / STUB_QUOTA_USAGE   what `compute regions describe` reports
+#                   for C3_CPUS/G2_CPUS (default 96 / 0).
+#   STUB_CPUS_LIMIT / STUB_CPUS_USAGE     the regional CPUS row (default 1000 / 0).
+#   STUB_E2_LIMIT / STUB_E2_USAGE         add an E2_CPUS row (absent by default).
+#   STUB_ALL_LIMIT / STUB_ALL_USAGE       CPUS_ALL_REGIONS from
+#                   `compute project-info describe` (default 500 / 0).
+#
+# Supported shape (positionals come before flags, as our scripts write them):
+#   gcloud <group...> <create|delete|describe|list|update|enable|get-credentials> [NAME] [flags]
+# `create` records a resource, `delete` removes it, `update`/`describe`/`list`
+# answer from the state dir, so a second `up` run sees what the first one
+# created. A cluster's state file holds its master authorized networks.
+# Anything else exits 2 so an unexpected call fails a test loudly.
+set -euo pipefail
+
+: "${STUB_LOG:?STUB_LOG must be set}"
+STATE="${STUB_STATE:-${STUB_LOG}.state}"
+mkdir -p "${STATE}"
+
+printf 'gcloud %s\n' "$*" >>"${STUB_LOG}"
+
+if [[ -n "${STUB_FAIL_ON:-}" && "$*" == *"${STUB_FAIL_ON}"* ]]; then
+  echo "gcloud-stub: injected failure on '${STUB_FAIL_ON}'" >&2
+  exit 1
+fi
+if [[ -n "${STUB_FAIL_EXACT:-}" && "$*" == "${STUB_FAIL_EXACT}" ]]; then
+  echo "gcloud-stub: injected failure on exact '${STUB_FAIL_EXACT}'" >&2
+  exit 1
+fi
+
+# Leading positionals: group words, the action, then an optional NAME.
+words=()
+for a in "$@"; do
+  case "${a}" in
+  -*) break ;;
+  *) words+=("${a}") ;;
+  esac
+done
+
+# Find the action word.
+action="" idx=-1
+for i in "${!words[@]}"; do
+  case "${words[$i]}" in
+  create | delete | describe | list | update | enable | get-credentials)
+    action="${words[$i]}"
+    idx="${i}"
+    break
+    ;;
+  esac
+done
+if [[ -z "${action}" ]]; then
+  echo "gcloud-stub: unknown subcommand: $*" >&2
+  exit 2
+fi
+
+kind="" name=""
+for ((j = 0; j < idx; j++)); do
+  kind="${kind:+${kind}_}${words[$j]}"
+done
+name="${words[$((idx + 1))]:-}"
+
+# Only the kinds our scripts use are known; anything else is a test failure.
+case "${kind}" in
+services | compute_networks | compute_networks_subnets | compute_routers | \
+  compute_routers_nats | container_clusters | container_node-pools | compute_regions | \
+  compute_project-info) ;;
+*)
+  echo "gcloud-stub: unknown subcommand: $*" >&2
+  exit 2
+  ;;
+esac
+
+# Flag values the stub cares about.
+filter_name="" authnets="" fmt=""
+args=("$@")
+for ((k = 0; k < ${#args[@]}; k++)); do
+  case "${args[$k]}" in
+  --filter=name=*) filter_name="${args[$k]#--filter=name=}" ;;
+  --master-authorized-networks) authnets="${args[$((k + 1))]:-}" ;;
+  --format) fmt="${args[$((k + 1))]:-}" ;;
+  esac
+done
+
+dir="${STATE}/${kind}"
+# Fidelity with the real CLI (gcloud 586.0.0): this list command has no list
+# flags, so --filter is rejected at argument parsing. Mirror that.
+if [[ "${kind}" == "compute_routers_nats" && "${action}" == "list" ]]; then
+  for a in "$@"; do
+    case "${a}" in
+    --filter | --filter=* | --limit | --limit=* | --sort-by | --sort-by=*)
+      echo "ERROR: (gcloud-stub.compute.routers.nats.list) unrecognized arguments: ${a}" >&2
+      exit 2
+      ;;
+    esac
+  done
+fi
+case "${action}" in
+enable | get-credentials) ;;
+create)
+  mkdir -p "${dir}"
+  if [[ -e "${dir}/${name}" ]]; then
+    echo "ERROR: (gcloud-stub) already exists: ${kind}/${name}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${authnets}" >"${dir}/${name}"
+  # A new cluster comes with its default node pool, like the real thing.
+  if [[ "${kind}" == "container_clusters" ]]; then
+    mkdir -p "${STATE}/container_node-pools"
+    : >"${STATE}/container_node-pools/default-pool"
+  fi
+  ;;
+update)
+  if [[ ! -e "${dir}/${name}" ]]; then
+    echo "ERROR: (gcloud-stub) NOT_FOUND: ${kind}/${name}" >&2
+    exit 1
+  fi
+  if [[ -n "${authnets}" ]]; then printf '%s\n' "${authnets}" >"${dir}/${name}"; fi
+  ;;
+delete)
+  if [[ ! -e "${dir}/${name}" ]]; then
+    echo "ERROR: (gcloud-stub) NOT_FOUND: ${kind}/${name}" >&2
+    exit 1
+  fi
+  rm -f "${dir}/${name}"
+  if [[ "${kind}" == "container_clusters" ]]; then
+    rm -f "${STATE}/container_node-pools"/*
+  fi
+  ;;
+describe)
+  if [[ "${kind}" == "compute_regions" ]]; then
+    # Shape of: --flatten 'quotas[]' --format 'csv[no-heading](metric,limit,usage)'
+    printf 'CPUS,%s.0,%s.0\nC3_CPUS,%s.0,%s.0\nG2_CPUS,%s.0,%s.0\n' \
+      "${STUB_CPUS_LIMIT:-1000}" "${STUB_CPUS_USAGE:-0}" \
+      "${STUB_QUOTA_LIMIT:-96}" "${STUB_QUOTA_USAGE:-0}" \
+      "${STUB_QUOTA_LIMIT:-96}" "${STUB_QUOTA_USAGE:-0}"
+    # Regions that report a separate E2 metric (only when asked for).
+    if [[ -n "${STUB_E2_LIMIT:-}" ]]; then
+      printf 'E2_CPUS,%s.0,%s.0\n' "${STUB_E2_LIMIT}" "${STUB_E2_USAGE:-0}"
+    fi
+    exit 0
+  fi
+  if [[ "${kind}" == "compute_project-info" ]]; then
+    # Global quotas, same csv shape.
+    printf 'CPUS_ALL_REGIONS,%s.0,%s.0\nSNAPSHOTS,1000.0,0.0\n' \
+      "${STUB_ALL_LIMIT:-500}" "${STUB_ALL_USAGE:-0}"
+    exit 0
+  fi
+  if [[ ! -e "${dir}/${name}" ]]; then
+    echo "ERROR: (gcloud-stub) NOT_FOUND: ${kind}/${name}" >&2
+    exit 1
+  fi
+  if [[ "${kind}" == "container_clusters" && "${fmt}" == *masterAuthorizedNetworksConfig.cidrBlocks* ]]; then
+    sep="${STUB_DESCRIBE_SEP:-;}"
+    tr ',' '\n' <"${dir}/${name}" | sed '/^$/d' | paste -sd "${sep}" -
+  else
+    echo "name: ${name}"
+  fi
+  ;;
+list)
+  if [[ -d "${dir}" ]]; then
+    for f in "${dir}"/*; do
+      [[ -e "${f}" ]] || continue
+      n="$(basename "${f}")"
+      if [[ -z "${filter_name}" || "${n}" == "${filter_name}" ]]; then
+        echo "${n}"
+      fi
+    done
+  fi
+  ;;
+esac
+exit 0
