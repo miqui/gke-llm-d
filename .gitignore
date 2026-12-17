@@ -1,0 +1,17 @@
+# Upstream llm-d clone, rendered manifests, cluster state file (llm-d-up.sh /
+# cluster-up.sh write here; it has its own .git, never commit it).
+.cache/
+
+# Parallel-agent git worktrees.
+.worktrees/
+
+# Logs and scratch.
+*.log
+tmp/
+.tmp/
+*.tmp
+
+# Editor / OS noise.
+.DS_Store
+*.swp
+*~
