@@ -8,15 +8,28 @@ set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=helpers.sh
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 
-if ! command -v jq >/dev/null 2>&1; then
+# Resolve jq NOW, before the in-pod run clears the environment (`env -i`): jq
+# may live outside the fixed system PATH given to the in-pod run (Homebrew:
+# /opt/homebrew/bin, /usr/local/bin), where the prerequisite check finds it but
+# the cleared PATH would not.
+jq_bin="$(command -v jq 2>/dev/null || true)"
+if [[ -z "${jq_bin}" ]]; then
   skip "jq not installed on this machine"
   finish
   exit
 fi
+case "${jq_bin}" in
+/*) ;;
+*) jq_bin="$(cd "$(dirname "${jq_bin}")" && pwd)/$(basename "${jq_bin}")" ;;
+esac
 
 # Pull the heredoc body out of smoke-test.sh (between <<'INPOD' and INPOD).
 script_file="$(mktemp "${TMPDIR:-/tmp}/inpod.XXXXXX")"
-trap 'rm -f "${script_file}"; cleanup_sandbox' EXIT
+# Private tool dir holding ONLY a jq symlink: exposes jq without exposing
+# anything else that lives next to it (e.g. a real curl in /opt/homebrew/bin).
+tool_dir="$(mktemp -d "${TMPDIR:-/tmp}/inpod-tools.XXXXXX")"
+ln -s "${jq_bin}" "${tool_dir}/jq"
+trap 'rm -rf "${script_file}" "${tool_dir}"; cleanup_sandbox' EXIT
 sed -n "/<<'INPOD'/,/^INPOD\$/p" "${SMOKE_SRC:-${REPO_ROOT}/scripts/smoke-test.sh}" | sed '1d;$d' >"${script_file}"
 [[ -s "${script_file}" ]] || {
   _bad "extracted the in-pod script"
@@ -25,10 +38,13 @@ sed -n "/<<'INPOD'/,/^INPOD\$/p" "${SMOKE_SRC:-${REPO_ROOT}/scripts/smoke-test.s
 }
 
 # inpod [VAR=value ...] -> OUT, RC
+# PATH: the curl stub first (must win over any real curl), then the private jq
+# dir, then the system dirs. LLMD_INPOD_SYSTEM_PATH lets test-smoke-inpod-path.sh
+# simulate a machine whose system dirs have no jq.
 inpod() {
   new_sandbox
   OUT="$(env -i HOME="${SANDBOX}" TMPDIR="${SANDBOX}" \
-    PATH="${LLMD_TESTS_DIR}/inpod-stubs:/usr/bin:/bin" \
+    PATH="${LLMD_TESTS_DIR}/inpod-stubs:${tool_dir}:${LLMD_INPOD_SYSTEM_PATH:-/usr/bin:/bin}" \
     FAKE_DIR="${SANDBOX}/fake" \
     ROUTER=optimized-baseline-epp MODEL=Qwen/Qwen2.5-0.5B-Instruct \
     PODS="decode-a=10.0.0.1 decode-b=10.0.0.2 decode-c=10.0.0.3" \

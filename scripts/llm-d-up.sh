@@ -88,11 +88,15 @@ run helm --kube-context "${LLMD_CTX}" upgrade --install "${GUIDE_NAME}" "${ROUTE
   --set-string "router.modelServers.matchLabels.llm-d\\.ai/guide=${GUIDE_NAME}"
 
 step "6/7 Model servers (${MODEL_REPLICAS} x vLLM CPU, one per node)"
-note "generate ${LLMD_RENDER_DIR#"${LLMD_ROOT}"/}/kustomization.yaml (config.env values layered over manifests/modelserver-qwen-cpu)"
+# A private directory per invocation (two deployments from one checkout must
+# not share a wrapper); dry-run only prints the would-be path, creates nothing.
+render_dir="${LLMD_RENDER_PREFIX}.XXXXXX"
+note "generate ${render_dir#"${LLMD_ROOT}"/}/kustomization.yaml (config.env values layered over manifests/modelserver-qwen-cpu)"
 if ! is_dry_run; then
   llmd_write_render_layer
+  render_dir="${LLMD_RENDER_DIR}"
 fi
-run_pipe kubectl --context "${LLMD_CTX}" kustomize "${LLMD_RENDER_DIR}" '|' kubectl --context "${LLMD_CTX}" apply --namespace "${NAMESPACE}" -f -
+run_pipe kubectl --context "${LLMD_CTX}" kustomize "${render_dir}" '|' kubectl --context "${LLMD_CTX}" apply --namespace "${NAMESPACE}" -f -
 
 step "7/7 Wait for readiness (timeout ${LLMD_READY_TIMEOUT}s)"
 cat >&2 <<EOF

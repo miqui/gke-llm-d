@@ -83,6 +83,26 @@ invoke() {
     bash "${SCRIPTS_DIR}/${script}" "$@" 2>&1)" && RC=0 || RC=$?
 }
 
+# run_printed CMDLINE -> sets OUT and RC. Runs a command line that a script
+# PRINTED for the user, the way a user would paste it: a fresh shell at the repo
+# root where NOTHING from the failed run is exported (no ENVX), same hermetic
+# PATH and stubs. The state file path is kept so the sandbox state is visible.
+run_printed() {
+  OUT="$(cd "${REPO_ROOT}" && env -i \
+    HOME="${SANDBOX}" \
+    PATH="${STUBS_DIR}:${TOOL_DIR}${PLUGIN_ON_PATH:+:${SANDBOX}/plugin-bin}" \
+    STUB_LOG="${STUB_LOG}" \
+    STUB_STATE="${STUB_STATE}" \
+    CLUSTER_STATE_FILE="${STATE_FILE}" \
+    bash -c "$1" 2>&1)" && RC=0 || RC=$?
+}
+
+# printed_cmd LABEL : the command text after "LABEL:" on the first output line
+# that starts with "!! LABEL:" (leading padding removed).
+printed_cmd() {
+  printf '%s\n' "${OUT}" | sed -n "s/^!! $1: *//p" | head -n 1
+}
+
 # ── assertions ───────────────────────────────────────────────────────────────
 _ok() {
   PASS=$((PASS + 1))

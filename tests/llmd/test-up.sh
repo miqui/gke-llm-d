@@ -9,6 +9,7 @@ K="kubectl --context ${CTX}"
 
 echo "happy path: command order"
 new_sandbox
+ENVX=(STUB_KUSTOMIZE_SAVE="${SANDBOX}/kz")
 invoke llm-d-up.sh --yes
 assert_rc 0 "exit 0"
 assert_log_order "ordering: context -> clone -> verify -> CRDs -> CRD wait -> namespace -> router -> overlay -> wait" \
@@ -22,7 +23,7 @@ assert_log_order "ordering: context -> clone -> verify -> CRDs -> CRD wait -> na
   "${K} create namespace llm-d --dry-run=client -o yaml" \
   "${K} apply -f -" \
   "helm --kube-context ${CTX} upgrade --install optimized-baseline" \
-  "${K} kustomize ${SBX_REPO}/.cache/render" \
+  "${K} kustomize ${SBX_REPO}/.cache/render." \
   "${K} apply --namespace llm-d -f -" \
   "${K} rollout status deployment/optimized-baseline-epp" \
   "${K} rollout status deployment/optimized-baseline-cpu-vllm-decode"
@@ -35,7 +36,15 @@ assert_log_has "router.modelServers.matchLabels.llm-d\\.ai/guide=optimized-basel
 assert_log_lacks "--create-namespace" "no helm --create-namespace (namespace made explicitly)"
 assert_log_lacks "secret" "no secret handling anywhere (public model)"
 assert_pinned_calls "EVERY kubectl/helm call is pinned to the kube-context"
-render="${SBX_REPO}/.cache/render/kustomization.yaml"
+# the wrapper lives in a private per-invocation dir that is gone after the run;
+# the stub kubectl saved a copy of what `kustomize <dir>` was given
+render="${SANDBOX}/kz/default.kustomization.yaml"
+render_dir="$(cat "${SANDBOX}/kz/default.dir" 2>/dev/null)"
+case "${render_dir}" in
+"${SBX_REPO}/.cache/render."??????) _ok "kustomize is given a private mktemp dir ${render_dir#"${SBX_REPO}"/}" ;;
+*) _bad "kustomize is given a private mktemp dir under .cache (got '${render_dir}')" ;;
+esac
+if [[ -e "${render_dir}" ]]; then _bad "render dir removed after the run"; else _ok "render dir removed after the run"; fi
 assert_file_has "${render}" "count: 3" "generated render layer: replicas 3"
 assert_file_has "${render}" 'value: "Qwen/Qwen2.5-0.5B-Instruct"' "generated render layer: model arg"
 assert_file_has "${render}" "newTag: v0.31.0" "generated render layer: image tag from VLLM_CPU_TAG"
@@ -89,9 +98,9 @@ cleanup_sandbox
 
 echo "overrides flow into the render layer"
 new_sandbox
-ENVX=(MODEL_REPLICAS=2 GUIDE_NAME=blue MODEL=acme/Tiny-Model VLLM_CPU_TAG=v9.9.9 VLLM_CPU_RESERVED_CPUS=2)
+ENVX=(STUB_KUSTOMIZE_SAVE="${SANDBOX}/kz" MODEL_REPLICAS=2 GUIDE_NAME=blue MODEL=acme/Tiny-Model VLLM_CPU_TAG=v9.9.9 VLLM_CPU_RESERVED_CPUS=2)
 invoke llm-d-up.sh --yes
-render="${SBX_REPO}/.cache/render/kustomization.yaml"
+render="${SANDBOX}/kz/default.kustomization.yaml"
 assert_rc 0 "exit 0 with overrides"
 assert_file_has "${render}" "count: 2" "MODEL_REPLICAS override"
 assert_file_has "${render}" 'value: "acme/Tiny-Model"' "MODEL override"

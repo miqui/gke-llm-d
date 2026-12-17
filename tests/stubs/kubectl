@@ -25,6 +25,19 @@
 #   STUB_ROUTER_PRESENT=1 `get deployment X -o name` finds the router (default:
 #                         absent => empty output).
 #   STUB_RAW_FAIL=1       `get --raw=...` (the API readiness probe) fails.
+#   STUB_TAG              name prefix of the files written by the three knobs
+#                         below (default "default"); lets concurrent runs of
+#                         the same stub keep their captures apart.
+#   STUB_KUSTOMIZE_SAVE=DIR   `kustomize <dir>`: copy <dir>/kustomization.yaml
+#                         to DIR/<tag>.kustomization.yaml, the dir argument to
+#                         DIR/<tag>.dir, and print the wrapper as the "rendered
+#                         manifest" (so `apply -f -` receives it).
+#   STUB_KUSTOMIZE_BARRIER=DIR  `kustomize`: touch DIR/<tag>, then wait (max
+#                         10 s) until two files exist in DIR, i.e. until a
+#                         concurrent run has written ITS wrapper too.
+#   STUB_KUSTOMIZE_FAIL=1 `kustomize` fails (exit 1).
+#   STUB_APPLY_SAVE=DIR   `apply --namespace ... -f -`: save stdin to
+#                         DIR/<tag>.applied.yaml.
 set -euo pipefail
 : "${STUB_LOG:?STUB_LOG must be set}"
 printf 'kubectl %s\n' "$*" >>"${STUB_LOG}"
@@ -35,6 +48,14 @@ fi
 # A consumer such as `kubectl apply -f -` must drain a pipe, otherwise the
 # producer on the left (e.g. `kubectl kustomize`) dies of SIGPIPE under pipefail.
 case " $* " in
+*" apply --namespace "*" -f - "*)
+  if [[ -n "${STUB_APPLY_SAVE:-}" ]]; then
+    mkdir -p "${STUB_APPLY_SAVE}"
+    cat >"${STUB_APPLY_SAVE}/${STUB_TAG:-default}.applied.yaml"
+  else
+    cat >/dev/null
+  fi
+  ;;
 *" -f - "*) cat >/dev/null ;;
 esac
 case " $* " in
@@ -74,7 +95,33 @@ case " $* " in
   fi
   printf 'ok'
   ;;
-*" kustomize "*) printf '# kubectl-stub: kustomize output\n' ;;
+*" kustomize "*)
+  kdir="" prev=""
+  for a in "$@"; do
+    [[ "${prev}" != "kustomize" ]] || kdir="${a}"
+    prev="${a}"
+  done
+  if [[ -n "${STUB_KUSTOMIZE_BARRIER:-}" ]]; then
+    mkdir -p "${STUB_KUSTOMIZE_BARRIER}"
+    : >"${STUB_KUSTOMIZE_BARRIER}/${STUB_TAG:-default}"
+    for ((i = 0; i < 100; i++)); do
+      [[ "$(find "${STUB_KUSTOMIZE_BARRIER}" -type f | wc -l)" -lt 2 ]] || break
+      sleep 0.1
+    done
+  fi
+  if [[ "${STUB_KUSTOMIZE_FAIL:-}" == "1" ]]; then
+    echo "kubectl-stub: injected kustomize failure" >&2
+    exit 1
+  fi
+  if [[ -n "${STUB_KUSTOMIZE_SAVE:-}" ]]; then
+    mkdir -p "${STUB_KUSTOMIZE_SAVE}"
+    printf '%s\n' "${kdir}" >"${STUB_KUSTOMIZE_SAVE}/${STUB_TAG:-default}.dir"
+    cp "${kdir}/kustomization.yaml" "${STUB_KUSTOMIZE_SAVE}/${STUB_TAG:-default}.kustomization.yaml" 2>/dev/null || :
+    cat "${kdir}/kustomization.yaml" 2>/dev/null || :
+  else
+    printf '# kubectl-stub: kustomize output\n'
+  fi
+  ;;
 *" rollout status "*) exit "${STUB_ROLLOUT_RC:-0}" ;;
 *" get pods "*"jsonpath="*)
   printf '%s' "${STUB_PODS-decode-a=10.0.0.1 decode-b=10.0.0.2 decode-c=10.0.0.3 }"

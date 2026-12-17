@@ -78,13 +78,15 @@ on_exit() {
   local rc=$?
   trap - EXIT
   if [[ "${rc}" -ne 0 && -n "${TOUCHED}" ]] && ! is_dry_run; then
-    local pfx
+    local pfx down
     pfx="$(override_env_prefix)"
+    down="$(pinned_target_prefix)./scripts/cluster-down.sh --ignore-state --yes"
     {
       printf '\n!! cluster-up.sh FAILED (exit %s) while billable resources exist or were being created.\n' "${rc}"
       printf '!! These may now exist and be BILLING in project %s (created in this run or already there):\n%s' "${PROJECT_ID}" "${TOUCHED}"
       printf '!! Recover (idempotent, resumes where it stopped):  %s./scripts/cluster-up.sh --yes\n' "${pfx}"
-      printf '!! Or tear everything down:                         %s./scripts/cluster-down.sh --yes\n' "${pfx}"
+      printf '!! Or tear everything down:                         %s\n' "${down}"
+      printf '!!   (pinned to THIS run: every name explicit + --ignore-state, so an older state file cannot retarget it)\n'
       printf '!! Check what exists:  gcloud container clusters list --project %s\n' "${PROJECT_ID}"
     } >&2
   fi
@@ -505,6 +507,13 @@ record_state() {
 }
 
 summary() {
+  # The short command is only right when the state file records THIS target
+  # (it is read by cluster-down.sh). If it could not be written, an older file
+  # may still describe another cluster: pin the names and skip the file.
+  local down="./scripts/cluster-down.sh --yes"
+  if ! state_matches_effective; then
+    down="$(pinned_target_prefix)./scripts/cluster-down.sh --ignore-state --yes"
+  fi
   cat <<EOF >&2
 
 Cluster '${CLUSTER_NAME}' is ready in ${PROJECT_ID}/${ZONE}.
@@ -512,7 +521,7 @@ Cluster '${CLUSTER_NAME}' is ready in ${PROJECT_ID}/${ZONE}.
   next:            kubectl --context $(kube_context) get nodes -o wide
 
 COST WARNING: $(cost_text)
-Spot=${USE_SPOT}. Run ./scripts/cluster-down.sh --yes when you are done.
+Spot=${USE_SPOT}. Run ${down} when you are done.
 If kubectl later times out, your egress IP probably changed: re-run
 cluster-up.sh --yes (re-syncs the master authorized networks: your new egress IP
 is ADDED to the existing list; AUTHORIZED_NETWORKS_REPLACE=true replaces it).

@@ -204,6 +204,11 @@ validate_cluster_config() {
   [[ "${NODE_DISK_SIZE_GB}" =~ ^[1-9][0-9]*$ ]] ||
     die_usage "NODE_DISK_SIZE_GB must be a positive integer (got '${NODE_DISK_SIZE_GB}')"
   [[ -n "${PROJECT_ID}" ]] || die_usage "PROJECT_ID is empty"
+  # GKE always creates its initial pool as "default-pool" and step 6 of
+  # cluster-up.sh deletes it. A model pool with that name would be mistaken for
+  # it (existence check) and then deleted: success with zero worker nodes.
+  [[ "${NODE_POOL}" != "default-pool" ]] ||
+    die_usage "NODE_POOL must not be 'default-pool': it is the name of GKE's temporary initial pool, which cluster-up.sh deletes (use e.g. llm-d-pool)"
   [[ "${NODE_DISK_TYPE}" =~ ^[a-z][a-z0-9-]*$ ]] ||
     die_usage "NODE_DISK_TYPE must look like pd-balanced (got '${NODE_DISK_TYPE}')"
   # C3 does not support pd-standard boot disks.
@@ -306,6 +311,19 @@ override_env_prefix() {
     v="${!k:-}"
     d="$(config_default "${k}" || true)"
     if [[ "${v}" != "${d}" ]]; then out+="${k}=$(quote_arg "${v}") "; fi
+  done
+  printf '%s' "${out}"
+}
+
+# "KEY=value " for EVERY state key, with its EFFECTIVE value (explicit env, else
+# state file, else config.env), shell-quoted. Used by printed commands that must
+# hit exactly THIS target when pasted into any shell: unlike override_env_prefix
+# it does not drop values that equal the config.env default, because a default
+# left out would be filled in from an older state file by cluster-down.sh.
+pinned_target_prefix() {
+  local k out=""
+  for k in ${STATE_KEYS}; do
+    out+="${k}=$(quote_arg "${!k:-}") "
   done
   printf '%s' "${out}"
 }
