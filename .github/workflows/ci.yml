@@ -1,0 +1,166 @@
+name: ci
+
+# Keyless CI: nothing here authenticates to GCP or touches a real cluster.
+# Required status checks for branch protection: `lint` and `test` (job names
+# below are load-bearing; do not rename them without updating the ruleset).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Pinned release binaries, each verified with sha256 before use.
+      # betterleaks: checksum copied from the release's own checksums.txt.
+      # shellcheck / shfmt publish no checksum file; the hashes below were
+      # computed once from the v0.11.0 / v3.15.0 linux-amd64 release assets and
+      # act as tamper detection from that point on. Bump version + hash together.
+      # Stays on the 1.x line (same as the owner's gke-kuma-platform-poc CI): in
+      # 2.x the `dir` subcommand is gone (`betterleaks dir .` errors out).
+      BETTERLEAKS_VERSION: "1.10.1"
+      BETTERLEAKS_SHA256: "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e" # betterleaks_1.10.1_linux_x64.tar.gz
+      SHELLCHECK_VERSION: "0.11.0"
+      SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198" # shellcheck-v0.11.0.linux.x86_64.tar.xz
+      SHFMT_VERSION: "3.15.0"
+      SHFMT_SHA256: "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41" # shfmt_v3.15.0_linux_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned shellcheck, shfmt, betterleaks (sha256-verified)
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/bin"
+          dl="${RUNNER_TEMP}/dl"
+          mkdir -p "${bin}" "${dl}"
+
+          fetch() { # URL SHA256 OUTFILE
+            curl --fail --silent --show-error --location --retry 3 -o "$3" "$1"
+            echo "$2  $3" | sha256sum --check --strict -
+          }
+
+          fetch "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+            "${SHELLCHECK_SHA256}" "${dl}/shellcheck.tar.xz"
+          tar -xJf "${dl}/shellcheck.tar.xz" -C "${bin}" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+          fetch "https://github.com/mvdan/sh/releases/download/v${SHFMT_VERSION}/shfmt_v${SHFMT_VERSION}_linux_amd64" \
+            "${SHFMT_SHA256}" "${bin}/shfmt"
+          chmod 755 "${bin}/shfmt"
+
+          fetch "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz" \
+            "${BETTERLEAKS_SHA256}" "${dl}/betterleaks.tar.gz"
+          tar -xzf "${dl}/betterleaks.tar.gz" -C "${bin}" betterleaks
+
+          echo "${bin}" >> "${GITHUB_PATH}"
+
+      - name: Tool versions
+        run: |
+          shellcheck --version | sed -n 2p
+          shfmt --version
+          betterleaks version
+
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          # Lint EVERY shell script under scripts/ and tests/: *.sh files plus
+          # the extension-less ones (stub executables in tests/stubs,
+          # tests/llmd/stubs and tests/llmd/inpod-stubs), recognised by their
+          # shebang. (A glob such as '*/stubs/*' silently skips
+          # 'inpod-stubs', so no path glob is used.)
+          files=()
+          while IFS= read -r -d '' f; do
+            case "${f}" in
+            *.sh) files+=("${f}") ;;
+            *)
+              first="$(head -n 1 "${f}" || true)"
+              case "${first}" in
+              '#!'*sh*) files+=("${f}") ;;
+              esac
+              ;;
+            esac
+          done < <(find scripts tests -type f -print0 | sort -z)
+          # Guard: nothing living in a stubs directory may escape the linter.
+          unlinted=0
+          while IFS= read -r -d '' f; do
+            found=0
+            for g in "${files[@]}"; do
+              if [ "${g}" = "${f}" ]; then found=1; fi
+            done
+            if [ "${found}" -eq 0 ]; then
+              echo "NOT LINTED: ${f}"
+              unlinted=1
+            fi
+          done < <(find scripts tests -type f -path '*stubs/*' -print0)
+          [ "${unlinted}" -eq 0 ] || { echo "a stub script has no shell shebang"; exit 1; }
+          echo "shellcheck: ${#files[@]} files"
+          printf '  %s\n' "${files[@]}"
+          shellcheck -x "${files[@]}"
+          shellcheck -x config.env
+
+      - name: shfmt
+        # config.env is deliberately excluded: its aligned trailing comments are
+        # not shfmt-canonical.
+        run: shfmt -i 2 -d scripts tests
+
+      - name: Secret scan (betterleaks)
+        run: betterleaks dir .
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: "true" # tests/run.sh turns this into REQUIRE_TOOLS=1: skipped == failed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # NO GCP authentication anywhere in this job (no google-github-actions/auth,
+      # no service-account key, no Workload Identity). The suites run the scripts
+      # against stub gcloud/kubectl/helm binaries or with --dry-run; the only
+      # real-tool calls are `gcloud <cmd> --help` (local text), `kubectl
+      # kustomize`, and `helm pull`/`helm template` of the public router chart
+      # (ghcr.io) against the pinned public llm-d commit (github.com). Those
+      # network fetches happen ONCE per run into a shared temp cache
+      # (UPSTREAM_CACHE, created by tests/run.sh) and are retried 3 times with
+      # backoff (retry_net in tests/llmd/helpers.sh); a persistent failure still
+      # fails the job (REQUIRE_TOOLS=1), a transient blip does not.
+      #
+      # The ubuntu-24.04 runner image ships git, curl, jq, kubectl, helm,
+      # kustomize and the Google Cloud CLI. Re-checked against
+      # actions/runner-images images/ubuntu/Ubuntu2404-Readme.md, image
+      # 20261129.29.1: Git 2.56.1, Kubectl 1.37.3, Helm 3.22.1, Google Cloud CLI
+      # 594.0.1, jq 1.7 (apt: 1.7.1-3ubuntu0.24.04.2), curl 8.5.0-2ubuntu10.16 --
+      # so no install step is needed. (Whether gcloud is /usr/bin/gcloud or lives
+      # elsewhere is NOT stated there; the tests must not depend on it.) This guard
+      # turns a future image change into a clear failure instead of a confusing
+      # one deep inside a test. jq is needed by tests/llmd/test-smoke-inpod.sh.
+      - name: Verify required tools are present
+        run: |
+          missing=0
+          for tool in bash git curl jq kubectl helm gcloud; do
+            if command -v "${tool}" > /dev/null 2>&1; then
+              echo "ok      ${tool}: $(command -v "${tool}")"
+            else
+              echo "MISSING ${tool}"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Test suites (tests/run.sh)
+        run: bash tests/run.sh

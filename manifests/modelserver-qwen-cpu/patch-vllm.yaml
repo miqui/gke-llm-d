@@ -1,0 +1,133 @@
+# Strategic-merge patch on the upstream `decode` Deployment.
+# Upstream (guides/optimized-baseline/modelserver/cpu/vllm/base/patch-vllm.yaml)
+# targets Llama-3.2-3B on 64 vCPU / 64 GiB with an HF-token Secret. Ours targets
+# Qwen2.5-0.5B-Instruct (public, ~1 GB) on a c3-standard-8 node (8 vCPU / 32 GB).
+#
+# Merge semantics worth knowing as a learner:
+#   * `args`, `env`, `volumes` are lists WITHOUT a merge key in this position or
+#     with one (env/volumes merge by `name`). `args` is replaced wholesale, which
+#     is why --shutdown-timeout (required by the upstream graceful-shutdown
+#     component, see its header comment) is repeated here.
+#   * `env` merges by name: upstream's HF_TOKEN entry would SURVIVE a plain
+#     patch, so it is removed with a `$patch: delete` directive below.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: decode
+spec:
+  # One replica per node (3 nodes). Enforced by the required anti-affinity below.
+  replicas: 3
+  # Fixed-capacity rollout: 3 replicas on exactly 3 nodes, each pod requesting
+  # most of a node, with required anti-affinity. The Deployment default
+  # (maxSurge 25% => 1, maxUnavailable 0) would first create a 4th pod for ANY
+  # pod-template change (image tag, env, args, `rollout restart`); that pod can
+  # never schedule (no free node), no old pod is removed, and the rollout hangs
+  # until progressDeadlineSeconds. maxSurge 0 + maxUnavailable 1 replaces one pod
+  # at a time in place instead (same pattern as upstream's fixed-capacity overlay
+  # guides/optimized-baseline/modelserver/xpu/sglang/base/patch-sglang.yaml).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  # spec.selector is IMMUTABLE once the Deployment exists. kustomize `labels`
+  # with includeSelectors: true (as the upstream base uses) would put
+  # llm-d.ai/guide and llm-d.ai/model into it, so changing MODEL or GUIDE_NAME
+  # on a live Deployment would be rejected by the API server. Replace it with the
+  # one key that never changes. The model/guide labels stay on the pod TEMPLATE
+  # and on object metadata, which is all that is needed: the router's
+  # InferencePool selects pods by the llm-d.ai/guide POD label, and
+  # llm-d-down.sh selects Deployments/ServiceAccounts by metadata label.
+  selector:
+    $patch: replace
+    matchLabels:
+      llm-d.ai/role: decode
+  # `kubectl rollout status` (used by llm-d-up.sh) reports failure once this many
+  # seconds pass without progress. The default (600s) is shorter than a cold
+  # start (image pull + model download), so match the startupProbe budget.
+  progressDeadlineSeconds: 3600
+  template:
+    spec:
+      # REQUIRED (hard) anti-affinity: the scheduler refuses to put two decode
+      # pods on one node. If a node is missing, the pod stays Pending rather
+      # than doubling up and starving the 5-CPU request. The selector matches on
+      # `llm-d.ai/role: decode` only (set by the upstream base) so it keeps
+      # working if MODEL or GUIDE_NAME is overridden.
+      # LIMITATION: that also means ANY other Deployment in the namespace whose
+      # pods carry llm-d.ai/role=decode collides with this one (shared
+      # anti-affinity, overlapping selectors). llm-d-up.sh refuses to deploy when
+      # it finds such a Deployment (llmd_check_decode_collision); use another
+      # NAMESPACE for a second model.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  llm-d.ai/role: decode
+      containers:
+        - name: modelserver
+          command: ["vllm", "serve"]
+          args:
+            - "Qwen/Qwen2.5-0.5B-Instruct"
+            - "--disable-access-log-for-endpoints=/health,/metrics,/v1/models"
+            - "--disable-hybrid-kv-cache-manager"
+            # 4096 tokens is plenty for a demo and keeps the KV cache small.
+            - "--max_model_len=4096"
+            # Drain in-flight requests on SIGTERM; must stay <= the grace period
+            # in recipes/modelserver/components/graceful-shutdown (see there).
+            - "--shutdown-timeout=45"
+          env:
+            # Public model: pulled anonymously from huggingface.co through Cloud
+            # NAT. Remove the upstream secretKeyRef entirely (no Secret exists).
+            - name: HF_TOKEN
+              $patch: delete
+            # GiB of RAM vLLM reserves for the KV cache (upstream: 32).
+            - name: VLLM_CPU_KVCACHE_SPACE
+              value: "4"
+            # OpenMP (inference) thread count. vLLM's default VLLM_CPU_OMP_THREADS_BIND=auto
+            # binds ONE thread per PHYSICAL core of the NUMA node (x86: the last
+            # SMT sibling of each core), then drops VLLM_CPU_NUM_OF_RESERVED_CPU
+            # of them for the API server / tokenizer / engine-core processes
+            # (docs: docs.vllm.ai/en/stable/getting_started/installation/cpu/).
+            # c3-standard-8 = 8 vCPU = 4 physical cores, so on the target node:
+            #   threads = 4 - 1 = 3   (<= the 5-CPU limit below: no CFS throttling)
+            # Reserving 2 would leave only 2 inference threads, i.e. throw compute
+            # away; the 5-CPU limit already leaves 2 CPUs for everything that is
+            # not an OpenMP thread. The count follows the HOST's physical cores
+            # (a kind node on a 8-core laptop binds 7 threads against a 5-CPU
+            # limit and logs a throttling warning) -> on such hosts raise
+            # VLLM_CPU_RESERVED_CPUS in config.env so threads <= the CPU limit.
+            # UNVERIFIED on real GKE hardware: check the "auto thread-binding
+            # list" line in `kubectl logs` of a model-server pod.
+            - name: VLLM_CPU_NUM_OF_RESERVED_CPU
+              value: "1"
+          resources:
+            # requests == limits => Guaranteed QoS: the pod is never throttled
+            # below, nor evicted before, burstable neighbours.
+            # 5 CPUs: c3-standard-8 has ~7.9 allocatable, of which GKE system
+            # pods (DaemonSets, kube-dns) and the 0.5-CPU router take ~2. 6 left
+            # almost no headroom; 5 fits with margin while still giving the 3
+            # OpenMP threads + serving processes more than enough CPU.
+            requests:
+              cpu: "5"
+              memory: 12Gi
+            limits:
+              cpu: "5"
+              memory: 12Gi
+          # Startup budget: first start pulls the ~several-GB CPU image AND
+          # downloads the model over NAT before /v1/models answers. Probes only
+          # start after the container is created, so this covers model download
+          # + load: 15s + 30s * 120 = ~60 min worst case; a healthy start is far
+          # shorter. Liveness/readiness are held off until startup succeeds.
+          startupProbe:
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 120
+      volumes:
+        # /dev/shm for vLLM IPC; the upstream 4Gi is oversized for a 0.5B model.
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi

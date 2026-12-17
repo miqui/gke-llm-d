@@ -1,0 +1,48 @@
+# Model-server overlay: Qwen2.5-0.5B-Instruct on CPU, 3 replicas, 1 per node.
+#
+# How it is built (see scripts/lib-llmd.sh for the full justification):
+#   * `resources` points at the UPSTREAM llm-d CPU/vLLM recipe, which
+#     llm-d-up.sh clones to .cache/llm-d at the pinned commit (LLM_D_COMMIT).
+#     We never copy upstream files into this repo.
+#   * `kubectl kustomize` allows a *directory* resource outside the kustomization
+#     root (only loose FILES are restricted), so no --load-restrictor flag is
+#     needed and `patch-vllm.yaml` can live here, next to this file.
+#   * The values below are the config.env defaults (MODEL_REPLICAS, MODEL,
+#     GUIDE_NAME, VLLM_CPU_IMAGE/TAG). llm-d-up.sh renders THROUGH a tiny
+#     generated wrapper (.cache/render/) that re-applies the config.env values,
+#     so overriding e.g. MODEL_REPLICAS=2 works without editing this file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  # <repo>/.cache/llm-d is created by scripts/llm-d-up.sh (gitignored).
+  - ../../.cache/llm-d/guides/optimized-baseline/modelserver/cpu/vllm/base
+
+# Upstream names things <prefix>decode (Deployment) + <prefix>sa. We keep the
+# upstream prefix so `kubectl get deploy` matches the upstream docs.
+
+# Overrides the upstream labels (Llama-3.2-3B-Instruct -> our model). The
+# `llm-d.ai/guide` label is the CONTRACT with the router: the router chart's
+# InferencePool + headless Service select PODS with
+# router.modelServers.matchLabels{llm-d.ai/guide=<GUIDE_NAME>}.
+#
+# includeSelectors is deliberately FALSE: it would write these values into the
+# Deployment's immutable spec.selector (so MODEL/GUIDE_NAME could never change on
+# a live Deployment). patch-vllm.yaml pins the selector to the stable
+# `llm-d.ai/role: decode`; these labels land on metadata + the pod template only.
+labels:
+  - pairs:
+      llm-d.ai/guide: optimized-baseline
+      llm-d.ai/model: Qwen2.5-0.5B-Instruct
+    includeSelectors: false
+    includeTemplates: true
+
+# Pin the vLLM CPU image in THIS repo as well (upstream pins it too, but a
+# future upstream bump must not silently change what we run). Keep in sync
+# with VLLM_CPU_IMAGE / VLLM_CPU_TAG in config.env.
+images:
+  - name: docker.io/vllm/vllm-openai-cpu
+    newTag: v0.31.0
+
+patches:
+  - path: patch-vllm.yaml

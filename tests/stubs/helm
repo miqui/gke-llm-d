@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Fake `helm` for tests (llm-d layer). NEVER touches a cluster or a registry:
+# appends its argv to $STUB_LOG and keeps a tiny release registry in the state
+# dir so re-running `up` sees the release the first run installed.
+#
+#   STUB_LOG       (required) every call appends one line: `helm <argv>`.
+#   STUB_STATE     state dir (default: $STUB_LOG.state).
+#   STUB_HELM_FAIL=1  every call fails (exit 1).
+#
+# Supported: `upgrade --install NAME ...`, `install NAME ...` (record release),
+# `uninstall NAME ...` (forget it), `status NAME ...` (exit 0 only if recorded).
+# Anything else exits 0 silently.
+set -euo pipefail
+: "${STUB_LOG:?STUB_LOG must be set}"
+STATE="${STUB_STATE:-${STUB_LOG}.state}"
+mkdir -p "${STATE}"
+printf 'helm %s\n' "$*" >>"${STUB_LOG}"
+if [[ "${STUB_HELM_FAIL:-}" == "1" ]]; then
+  echo "helm-stub: injected failure" >&2
+  exit 1
+fi
+# Drop the global `--kube-context X` (logged above, irrelevant to the registry).
+args=()
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--kube-context" ]]; then
+    shift 2 || break
+  else
+    args+=("$1")
+    shift
+  fi
+done
+set -- ${args[@]+"${args[@]}"}
+cmd="${1:-}"
+case "${cmd}" in
+upgrade | install)
+  [[ "${cmd}" == "upgrade" && "${2:-}" == "--install" ]] && name="${3:-}" || name="${2:-}"
+  : >"${STATE}/helm-release-${name}"
+  ;;
+uninstall)
+  rm -f "${STATE}/helm-release-${2:-}"
+  ;;
+status)
+  [[ -f "${STATE}/helm-release-${2:-}" ]] || {
+    echo "Error: release: not found" >&2
+    exit 1
+  }
+  ;;
+esac
+exit 0

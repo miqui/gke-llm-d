@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake `gke-gcloud-auth-plugin`: only has to EXIST on PATH, so llmd_preflight's
+# "a gke_* context needs the auth plugin" check passes. It never authenticates.
+# Logs its argv to $STUB_LOG when set (a call would be a test bug).
+[[ -z "${STUB_LOG:-}" ]] || printf 'gke-gcloud-auth-plugin %s\n' "$*" >>"${STUB_LOG}"
+echo "gke-gcloud-auth-plugin-stub: not a real plugin" >&2
+exit 1

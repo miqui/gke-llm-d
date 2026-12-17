@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake `curl` for tests. NEVER touches the network: logs argv to $STUB_LOG and
+# prints $STUB_CURL_OUTPUT (default: a documentation-range IP, 203.0.113.7).
+set -euo pipefail
+: "${STUB_LOG:?STUB_LOG must be set}"
+printf 'curl %s\n' "$*" >>"${STUB_LOG}"
+printf '%s\n' "${STUB_CURL_OUTPUT:-203.0.113.7}"
